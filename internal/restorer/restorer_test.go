@@ -754,6 +754,26 @@ func TestRestorerTraverseTree(t *testing.T) {
 	}
 }
 
+func TestRestorerSelectFilterDirectoryInvariant(t *testing.T) {
+	repo := repository.TestRepository(t)
+	sn, _ := saveSnapshot(t, repo, Snapshot{
+		Nodes: map[string]Node{
+			"dir": Dir{},
+		},
+	}, noopGetGenericAttributes)
+
+	res := NewRestorer(repo, sn, Options{})
+	res.SelectFilter = func(string, bool) (bool, bool) {
+		return true, false
+	}
+	defer func() {
+		r := recover()
+		rtest.Equals(t, "selected directory has childMayBeSelected=false", r)
+	}()
+
+	_, _ = res.RestoreTo(t.Context(), t.TempDir())
+}
+
 func normalizeFileMode(mode os.FileMode) os.FileMode {
 	if runtime.GOOS == "windows" {
 		if mode.IsDir() {
@@ -1278,6 +1298,66 @@ func TestRestoreIfChanged(t *testing.T) {
 	}
 }
 
+// A file with a single link must be restored as a separate file, even if a
+// hardlinked file in the snapshot has the same inode and device ID.
+func TestRestorerHardlinkSingleLinkSameInode(t *testing.T) {
+	const linkedData = "content: linked\n"
+	const singleData = "content: single link\n"
+	linked := File{Data: linkedData, Inode: 42, Links: 2}
+	single := File{Data: singleData, Inode: 42, Links: 1}
+
+	var tests = []struct {
+		name   string
+		nodes  map[string]Node
+		linked [2]string
+		single string
+	}{
+		{
+			name:   "single link after hardlinks",
+			nodes:  map[string]Node{"a1": linked, "a2": linked, "b": single},
+			linked: [2]string{"a1", "a2"},
+			single: "b",
+		},
+		{
+			name:   "single link before hardlinks",
+			nodes:  map[string]Node{"a": single, "b1": linked, "b2": linked},
+			linked: [2]string{"b1", "b2"},
+			single: "a",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			repo := repository.TestRepository(t)
+			sn, _ := saveSnapshot(t, repo, Snapshot{Nodes: test.nodes}, noopGetGenericAttributes)
+
+			tempdir := rtest.TempDir(t)
+			res := NewRestorer(repo, sn, Options{})
+			_, err := res.RestoreTo(t.Context(), tempdir)
+			rtest.OK(t, err)
+
+			for _, name := range test.linked {
+				buf, err := os.ReadFile(filepath.Join(tempdir, name))
+				rtest.OK(t, err)
+				rtest.Equals(t, linkedData, string(buf), "wrong content for "+name)
+			}
+			buf, err := os.ReadFile(filepath.Join(tempdir, test.single))
+			rtest.OK(t, err)
+			rtest.Equals(t, singleData, string(buf), "wrong content for "+test.single)
+
+			fi1, err := os.Stat(filepath.Join(tempdir, test.linked[0]))
+			rtest.OK(t, err)
+			fi2, err := os.Stat(filepath.Join(tempdir, test.linked[1]))
+			rtest.OK(t, err)
+			fiSingle, err := os.Stat(filepath.Join(tempdir, test.single))
+			rtest.OK(t, err)
+
+			rtest.Assert(t, os.SameFile(fi1, fi2), "%v and %v are not hardlinked", test.linked[0], test.linked[1])
+			rtest.Assert(t, !os.SameFile(fi1, fiSingle), "%v is a hardlink to %v", test.single, test.linked[0])
+		})
+	}
+}
+
 func TestRestoreDryRun(t *testing.T) {
 	snapshot := Snapshot{
 		Nodes: map[string]Node{
@@ -1421,10 +1501,9 @@ func TestRestoreDelete(t *testing.T) {
 		{
 			selectFilter: func(item string, isDir bool) (selectedForRestore bool, childMayBeSelected bool) {
 				switch item {
-				case filepath.FromSlash("/dir"):
+				case filepath.FromSlash("/dir"), filepath.FromSlash("/dir2"):
 					selectedForRestore = true
-				case filepath.FromSlash("/dir2"):
-					selectedForRestore = true
+					childMayBeSelected = isDir
 				}
 				return
 			},
@@ -1516,6 +1595,73 @@ func TestRestoreDeleteUnloadableTree(t *testing.T) {
 		_, err := os.Stat(filepath.Join(tempdir, fn))
 		rtest.OK(t, err)
 	}
+}
+
+func TestRestoreDeleteNilSubtree(t *testing.T) {
+	repo := repository.TestRepository(t)
+	tempdir := rtest.TempDir(t)
+	ctx := t.Context()
+	subdir := filepath.Join(tempdir, "sub")
+
+	// existing content in the target that is not known to the snapshot
+	rtest.OK(t, os.MkdirAll(subdir, 0o755))
+	rtest.OK(t, os.WriteFile(filepath.Join(subdir, "keep"), []byte("keep"), 0o644))
+
+	var rootID restic.ID
+	rtest.OK(t, repo.WithBlobUploader(ctx, func(ctx context.Context, uploader restic.BlobSaverWithAsync) error {
+		subID := data.TestSaveNodes(t, ctx, uploader, []*data.Node{
+			{
+				// directory node without a subtree reference
+				Type: data.NodeTypeDir,
+				Name: "mdir",
+			},
+			{
+				Type:    data.NodeTypeFile,
+				Mode:    0o644,
+				Name:    "zfile",
+				UID:     uint32(os.Getuid()),
+				GID:     uint32(os.Getgid()),
+				Content: []restic.ID{saveFile(t, uploader, "content: zfile\n")},
+				Size:    uint64(len("content: zfile\n")),
+			},
+		})
+		rootID = data.TestSaveNodes(t, ctx, uploader, []*data.Node{
+			{
+				Type:    data.NodeTypeDir,
+				Mode:    0o755,
+				Name:    "sub",
+				UID:     uint32(os.Getuid()),
+				GID:     uint32(os.Getgid()),
+				Subtree: &subID,
+			},
+		})
+		return nil
+	}))
+
+	sn, err := data.NewSnapshot([]string{"test"}, nil, "", time.Now())
+	rtest.OK(t, err)
+	sn.Tree = &rootID
+
+	res := NewRestorer(repo, sn, Options{Delete: true})
+	var errs []error
+	res.Error = func(_ string, err error) error {
+		errs = append(errs, err)
+		return nil
+	}
+
+	_, err = res.RestoreTo(ctx, tempdir)
+	rtest.OK(t, err)
+	rtest.Assert(t, len(errs) > 0, "expected an error for the directory without subtree")
+	for _, err := range errs {
+		rtest.Assert(t, strings.Contains(err.Error(), "without subtree"), "unexpected error %v", err)
+	}
+
+	content, err := os.ReadFile(filepath.Join(subdir, "keep"))
+	rtest.OK(t, err)
+	rtest.Equals(t, "keep", string(content))
+	content, err = os.ReadFile(filepath.Join(subdir, "zfile"))
+	rtest.OK(t, err)
+	rtest.Equals(t, "content: zfile\n", string(content))
 }
 
 func TestRestoreToFile(t *testing.T) {
