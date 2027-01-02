@@ -202,11 +202,10 @@ func (res *Restorer) traverseTreeInner(ctx context.Context, target, location str
 
 		// ensure that the node name does not contain anything that refers to a
 		// top-level directory.
-		nodeName := filepath.Base(filepath.Join(string(filepath.Separator), node.Name))
-		if nodeName != node.Name {
+		if !data.IsValidNodeName(node.Name) {
 			// force disable deletion to prevent unexpected behavior
 			res.opts.Delete = false
-			debug.Log("node %q has invalid name %q", node.Name, nodeName)
+			debug.Log("node has invalid name %q", node.Name)
 			err := res.sanitizeError(location, errors.Errorf("invalid child node name %q", node.Name))
 			if err != nil {
 				return nil, hasRestored, err
@@ -214,8 +213,8 @@ func (res *Restorer) traverseTreeInner(ctx context.Context, target, location str
 			continue
 		}
 
-		nodeTarget := filepath.Join(target, nodeName)
-		nodeLocation := filepath.Join(location, nodeName)
+		nodeTarget := filepath.Join(target, node.Name)
+		nodeLocation := filepath.Join(location, node.Name)
 
 		if target == nodeTarget || !fs.HasPathPrefix(target, nodeTarget) {
 			debug.Log("target: %v %v", target, nodeTarget)
@@ -421,14 +420,12 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 				return nil
 			}
 
-			if node.Links > 1 {
-				if idx.Has(node.Inode, node.DeviceID) {
-					// a hardlinked file does not increase the restore size
-					res.opts.Progress.AddFile(0)
-					return nil
-				}
-				idx.Add(node.Inode, node.DeviceID, location)
+			if _, equal := idx.LookupEqual(node); equal {
+				// a hardlinked file does not increase the restore size
+				res.opts.Progress.AddFile(0)
+				return nil
 			}
+			idx.Add(node, location)
 
 			buf, err = res.withOverwriteCheck(ctx, node, target, location, false, buf, func(updateMetadataOnly bool, matches *fileState) error {
 				if updateMetadataOnly {
@@ -479,9 +476,9 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 				return err
 			}
 
-			if node.Links > 1 && idx.Has(node.Inode, node.DeviceID) && idx.Value(node.Inode, node.DeviceID) != location {
+			if hardlinkTarget, equal := idx.LookupEqual(node); equal && hardlinkTarget != location {
 				_, err := res.withOverwriteCheck(ctx, node, target, location, true, nil, func(_ bool, _ *fileState) error {
-					return res.restoreHardlinkAt(node, filerestorer.targetPath(idx.Value(node.Inode, node.DeviceID)), target, location)
+					return res.restoreHardlinkAt(node, filerestorer.targetPath(hardlinkTarget), target, location)
 				})
 				return err
 			}

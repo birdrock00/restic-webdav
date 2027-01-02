@@ -20,7 +20,8 @@ type Dumper struct {
 	format string
 	repo   restic.Loader
 	w      io.Writer
-	// Error reports a node that is skipped due to an error. Currently only used to report out-of-order directory entries.
+	// Error reports a node that is skipped due to an error. Used to report out-of-order directory entries
+	// and, with the path of the containing directory, entries with an invalid name.
 	Error func(nodePath string, err error)
 }
 
@@ -68,6 +69,11 @@ func (d *Dumper) sendTrees(ctx context.Context, nodes data.TreeNodeIterator, roo
 			return item.Error
 		}
 		node := item.Node
+		// like the restorer, skip names that would move the entry to a different directory
+		if !data.IsValidNodeName(node.Name) {
+			d.Error(rootPath, errors.Errorf("invalid child node name %q", node.Name))
+			continue
+		}
 		node.Path = path.Join(rootPath, node.Name)
 		if err := d.sendNodes(ctx, node, ch); err != nil {
 			return err
@@ -90,10 +96,17 @@ func (d *Dumper) sendNodes(ctx context.Context, root *data.Node, ch chan *data.N
 
 	return walker.Walk(ctx, d.repo, *root.Subtree, walker.WalkVisitor{
 		EnforceTreeOrder: true,
-		ProcessNode: func(_ restic.ID, nodePath string, node *data.Node, err error) error {
+		ProcessNode: func(_ restic.ID, parentPath string, node *data.Node, err error) error {
 			if errors.Is(err, data.ErrTreeNotOrdered) {
-				d.Error(path.Join(root.Path, nodePath), err)
+				p := path.Join(parentPath, node.Name)
+				d.Error(path.Join(root.Path, p), err)
 				// Skip only this entry. ErrSkipNode would drop the rest of a non-directory.
+				return nil
+			} else if node != nil && !data.IsValidNodeName(node.Name) {
+				d.Error(path.Join(root.Path, parentPath), errors.Errorf("invalid child node name %q", node.Name))
+				if node.Type == data.NodeTypeDir {
+					return walker.ErrSkipNode
+				}
 				return nil
 			} else if err != nil {
 				return err
@@ -101,7 +114,7 @@ func (d *Dumper) sendNodes(ctx context.Context, root *data.Node, ch chan *data.N
 				return nil
 			}
 
-			node.Path = path.Join(root.Path, nodePath)
+			node.Path = path.Join(root.Path, parentPath, node.Name)
 			if node.Type != data.NodeTypeFile && node.Type != data.NodeTypeDir && node.Type != data.NodeTypeSymlink {
 				return nil
 			}
